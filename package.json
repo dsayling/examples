@@ -1,0 +1,14 @@
+{
+  "name": "ruvector-practical-examples",
+  "version": "1.0.0",
+  "description": "3 practical ruvector examples grounded in real development work",
+  "type": "module",
+  "scripts": {
+    "example:tickets": "node examples/01-support-ticket-search/index.mjs",
+    "example:code": "node examples/02-codebase-search/index.mjs",
+    "example:rag": "node examples/03-rag-doc-store/index.mjs"
+  },
+  "dependencies": {
+    "ruvector": "^0.1.0"
+  }
+}

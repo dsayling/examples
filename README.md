@@ -136,6 +136,12 @@ step definitions or ignore the domain glossary.
 npm run example:bdd
 ```
 
+**Deploying to production?** See
+[`examples/04-bdd-converter/DEPLOYMENT.md`](examples/04-bdd-converter/DEPLOYMENT.md)
+for a full guide covering Cloud Run, what to do with the in-memory ruvector
+index, whether you need a database, replacing Ollama with managed APIs, and a
+cost estimate for a real internal tool.
+
 **Swapping the LLM or embedding provider** (in `index.mjs`):
 
 ```js

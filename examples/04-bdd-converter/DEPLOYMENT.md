@@ -48,27 +48,51 @@ or re-embed your corpus when switching.
 
 ## The vector DB problem: three real options
 
-ruvector builds its index in memory and drops it when the process exits. In
-Cloud Run that happens constantly. Here's how to handle it, in order of
-increasing complexity:
+The current code creates `VectorDB` with no `storagePath`, so the index lives
+only in memory. ruvector does support disk persistence — pass `storagePath` in
+the constructor and it writes automatically using REDB (for metadata) and
+memory-mapped files (for vectors). No explicit `save()` or `flush()` calls are
+needed.
+
+```js
+// In-memory only (current behaviour)
+const glossaryDB = new VectorDB({ dimensions: 768, distanceMetric: 'Cosine' });
+
+// Persistent — ruvector writes to disk automatically
+const glossaryDB = new VectorDB({
+  dimensions: 768,
+  distanceMetric: 'Cosine',
+  storagePath: '/tmp/ruvector/glossary.db',  // directory, created if absent
+});
+```
+
+The catch for Cloud Run: ruvector uses **memory-mapped files** (`memmap2`) for
+vector data. mmap requires a real local filesystem. Cloud Storage FUSE mounts
+don't support mmap reliably, so you can't point `storagePath` directly at a
+mounted GCS bucket. The index must live on local disk (e.g. `/tmp`), which
+Cloud Run provides as ephemeral tmpfs storage (up to 32 GB).
+
+Here's how to handle this, in order of increasing complexity:
 
 ---
 
 ### Option 1 — Re-index on startup from Cloud Storage (recommended for this use case)
 
 The corpus here is small: 12 glossary terms and ~35 step definitions. Re-embedding
-them takes roughly 2–4 seconds and costs fractions of a cent.
+them takes roughly 2–4 seconds and costs fractions of a cent. Skip `storagePath`
+entirely and keep the index in-memory, rebuilding it from raw JSON on each cold
+start.
 
 **Architecture:**
 ```
 Cloud Storage bucket
   └─ bdd-corpus/
-       ├─ glossary.json       ← your glossary terms
-       └─ steps.json          ← your step definitions
+       ├─ glossary.json       ← glossary terms (source of truth)
+       └─ steps.json          ← step definitions (source of truth)
 
 Cloud Run (Node.js, stateless)
-  startup: download JSON → embed → build ruvector index in memory
-  request: search index → call Gemini → return Gherkin
+  cold start: download JSON from GCS → embed → build ruvector in-memory index
+  warm request: search cached in-memory index → call Gemini → return Gherkin
 ```
 
 **What this looks like in code:**
@@ -79,56 +103,91 @@ import { Storage } from '@google-cloud/storage';
 const storage = new Storage();
 
 async function loadCorpus() {
-  const [glossaryData] = await storage
-    .bucket(process.env.CORPUS_BUCKET)
-    .file('bdd-corpus/glossary.json')
-    .download();
-  return JSON.parse(glossaryData.toString());
+  const bucket = storage.bucket(process.env.CORPUS_BUCKET);
+  const [glossaryData] = await bucket.file('bdd-corpus/glossary.json').download();
+  const [stepsData]    = await bucket.file('bdd-corpus/steps.json').download();
+  return {
+    glossaryTerms: JSON.parse(glossaryData.toString()),
+    existingSteps: JSON.parse(stepsData.toString()),
+  };
 }
 ```
 
-Store the indexes in module scope. Cloud Run will reuse warm instances, so
+Store the built indexes in module scope. Cloud Run reuses warm instances, so
 most requests hit an already-indexed container. Cold starts pay the 2–4 second
-setup cost once.
+setup cost once, then serve until the instance is recycled.
 
 **Why this works well here:**
-- Glossary and steps are semi-static (updated by the team, not per-request)
-- Corpus fits in memory with room to spare
+- Glossary and steps are semi-static (curated by the team, not updated per-request)
+- The entire corpus fits in memory with room to spare
 - No database to provision, patch, or pay for
-- Adding a new step = update `steps.json` in GCS, deploy a new revision
+- Adding a new step = update `steps.json` in GCS, trigger a new revision
 
 **When it stops working:**
-- Corpus grows to thousands of items (slow cold start, high embedding API cost on
-  every new container instance)
+- Corpus grows to thousands of items (cold start becomes slow; embedding cost
+  per new container instance adds up)
 - Multiple services need the same index
-- You need real-time updates without redeployment
+- You need real-time updates without a redeployment
 
 ---
 
-### Option 2 — Persist the serialized index to Cloud Storage
+### Option 2 — Build the index once; stage it in GCS; load from local `/tmp` on startup
 
-If ruvector adds serialization support (`db.save()` / `VectorDB.load()`), you can
-write the built index to GCS and read it back on startup. This separates the
-indexing step from the serving step:
+For a larger corpus, separate the expensive indexing work (embed + build) from
+the cheap serving work (search). A Cloud Run Job runs whenever the corpus
+changes, builds the index to a local directory, exports it to a single portable
+RVF file, and stores that in GCS. The serving container downloads it on startup
+and opens it locally.
 
+**ruvector's RVF format** is a self-contained binary archive of the full index
+(vectors, metadata, learned weights). The CLI that ships with ruvector handles
+export and ingest:
+
+```bash
+# In the indexer job: build the index then export to RVF
+node build-index.mjs          # writes to /tmp/ruvector/glossary.db/
+npx ruvector rvf export /tmp/ruvector/glossary.db --output glossary.rvf
+npx ruvector rvf export /tmp/ruvector/steps.db    --output steps.rvf
+
+# Upload the snapshots to GCS
+gcloud storage cp glossary.rvf gs://$CORPUS_BUCKET/index/glossary.rvf
+gcloud storage cp steps.rvf    gs://$CORPUS_BUCKET/index/steps.rvf
 ```
-Cloud Run Job (indexer) — runs on corpus change
-  1. Download glossary.json + steps.json from GCS
-  2. Call Vertex AI embeddings for each item
-  3. Build ruvector indexes
-  4. Serialize to glossary.bin + steps.bin → upload to GCS
+
+```bash
+# In the serving container: startup script
+gcloud storage cp gs://$CORPUS_BUCKET/index/glossary.rvf /tmp/glossary.rvf
+gcloud storage cp gs://$CORPUS_BUCKET/index/steps.rvf    /tmp/steps.rvf
+
+npx ruvector rvf ingest /tmp/ruvector/glossary.db --input glossary.rvf
+npx ruvector rvf ingest /tmp/ruvector/steps.db    --input steps.rvf
+```
+
+The Node.js service then opens the pre-built indexes with `storagePath` pointing
+at `/tmp/ruvector/glossary.db` and `/tmp/ruvector/steps.db`. No re-embedding on
+startup — just load and serve.
+
+**Architecture:**
+```
+Cloud Storage bucket
+  └─ index/
+       ├─ glossary.rvf    ← pre-built ruvector snapshot
+       └─ steps.rvf       ← pre-built ruvector snapshot
+
+Cloud Run Job (indexer) — triggered on corpus change
+  1. Embed glossary.json + steps.json via Vertex AI
+  2. Write index to local /tmp with storagePath
+  3. Export to .rvf → upload to GCS
 
 Cloud Run Service (server) — startup
-  1. Download glossary.bin + steps.bin from GCS
-  2. Deserialize into ruvector indexes in memory
-  3. Serve requests
+  1. Download *.rvf from GCS to /tmp
+  2. Ingest into local index directories
+  3. Open with storagePath → serve requests (mmap reads from /tmp)
 ```
 
-**When ruvector's self-learning matters:** if you instrument accepted/rejected
-scenario feedback, those learned weights need to be written back to GCS after
-each update. That requires careful handling — don't write on every request
-(race conditions across instances), write from a designated writer instance or
-a background job.
+**When this makes sense:** corpus is large enough that cold-start re-embedding
+is expensive, but updates are still infrequent (daily or less). The indexer job
+runs off the critical path; the server starts in seconds by loading a snapshot.
 
 ---
 
@@ -273,28 +332,38 @@ on startup is operationally simpler than provisioning and connecting to Cloud SQ
 
 When you do add a database, AlloyDB (managed Postgres) with the pgvector
 extension is the natural GCP choice. It coexists with Cloud Run easily via
-Cloud SQL Auth Proxy (runs as a sidecar) or private VPC peering.
+the Cloud SQL Auth Proxy or private VPC peering.
 
 ---
 
 ## What about ruvector's self-learning?
 
-The GNN re-ranking is the differentiating feature of ruvector. In a stateless
-Cloud Run deployment it goes dormant unless you do one of:
+The GNN re-ranking is ruvector's differentiating feature. It's also stateful:
+the learned weights live inside the index that `storagePath` manages. In a
+stateless Cloud Run deployment the learning either accumulates only within a
+single instance's lifetime or you take deliberate steps to persist it.
 
-1. **Persist learned weights to GCS** after each update batch. Simple but
-   requires a single writer to avoid race conditions across instances.
-2. **Use `min-instances: 1`** in Cloud Run so at least one container is always
-   warm and accumulates learning in memory. You lose it on redeploy. Acceptable
-   for a low-traffic internal tool.
-3. **Dedicated stateful service** — run ruvector inside a single-replica
-   container on GKE with a persistent disk, and expose it as an internal gRPC
-   service that Cloud Run calls. Expensive to operate; worth it only when the
-   self-learning demonstrably improves quality for your team.
+**Option A — `min-instances: 1` (pragmatic for internal tools)**
+Set at least one instance to always be warm. The index stays alive in `/tmp`,
+and ruvector accumulates query pattern data continuously. You lose the learned
+state on redeployment, which is acceptable if deployments are infrequent and
+the team is okay restarting the learning curve. Cost: ~$15/month for a
+small instance.
 
-For most teams, option 2 (min-instances: 1) is the pragmatic choice: it costs
-roughly $15/month for a small instance and keeps the learned state alive across
-normal operation, surviving only planned deployments.
+**Option B — periodic snapshot to GCS**
+Use Option 2's RVF snapshot mechanism on a schedule: after every N accepted
+scenarios (or on a cron), export the current index to GCS. New instances
+(or instances after a deploy) download the latest snapshot and resume from
+where learning left off. Requires one designated writer instance to avoid
+concurrent export conflicts — use Cloud Run's `--max-instances 1` if the
+traffic allows it, or coordinate via a GCS object lock.
+
+**Option C — dedicated stateful service**
+Run ruvector inside a single-replica container on Cloud Run with
+`--no-cpu-throttling` and `min-instances: 1`, or on GKE with a persistent
+disk. Expose it as an internal service that the stateless converter calls.
+This is the right architecture when the self-learning feedback loop is a
+product requirement, not an experiment.
 
 ---
 

@@ -6,10 +6,10 @@
  * issues over and over.
  *
  * What this does:
- *   1. Takes incoming support tickets and turns them into vectors (embeddings)
+ *   1. Takes incoming support tickets and generates real semantic embeddings via Ollama
  *   2. Stores them in ruvector with metadata (priority, category, status, assignee)
  *   3. When a new ticket comes in, searches for similar existing tickets
- *   4. Suggests duplicates and auto-routes based on what matched
+ *   4. Suggests duplicates and uses Ollama to explain routing decisions
  *
  * Why ruvector over a regular DB with LIKE queries:
  *   - "Login broken on Chrome" and "Can't sign in using Google Chrome" are the SAME
@@ -18,28 +18,62 @@
  *   - The self-learning bit: ruvector's GNN layer watches which search results your
  *     team actually clicks on / marks as duplicates, and over time it re-ranks future
  *     results so the best matches float to the top without you tuning anything.
+ *
+ * Prerequisites:
+ *   - Ollama running locally: https://ollama.com
+ *   - Pull the embedding model:  ollama pull nomic-embed-text
+ *   - Pull the chat model:       ollama pull llama3.2
  */
 
 import { VectorDB } from 'ruvector';
 
-// --- Fake embedding function ---
-// In production you'd use an actual model (e.g., sentence-transformers, OpenAI embeddings).
-// Here we simulate 128-dimensional embeddings so you can run this without a model.
-function fakeEmbed(text) {
-  const vec = new Float32Array(128);
-  // Deterministic hash-based embedding so similar text produces similar vectors
-  for (let i = 0; i < text.length; i++) {
-    const charCode = text.charCodeAt(i);
-    vec[i % 128] += charCode * 0.001;
-    vec[(i * 7 + 13) % 128] += charCode * 0.0005;
-    vec[(i * 3 + 41) % 128] += charCode * 0.0003;
+const OLLAMA_BASE_URL = process.env.OLLAMA_BASE_URL || 'http://localhost:11434';
+const EMBEDDING_MODEL = process.env.OLLAMA_EMBED_MODEL || 'nomic-embed-text';
+const CHAT_MODEL = process.env.OLLAMA_CHAT_MODEL || 'llama3.2';
+
+// --- Ollama embedding function ---
+// Uses nomic-embed-text which produces 768-dimensional vectors.
+// These are real semantic embeddings — "login error" and "sign in failed" will
+// be close in vector space, even though they share no keywords.
+async function embed(text) {
+  const response = await fetch(`${OLLAMA_BASE_URL}/api/embeddings`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model: EMBEDDING_MODEL, prompt: text }),
+  });
+  if (!response.ok) {
+    throw new Error(`Ollama embeddings failed (${response.status}): ${response.statusText}`);
   }
-  // Normalize to unit vector (cosine similarity needs this)
-  const magnitude = Math.sqrt(vec.reduce((sum, val) => sum + val * val, 0));
-  for (let i = 0; i < vec.length; i++) {
-    vec[i] /= magnitude || 1;
+  const data = await response.json();
+  return new Float32Array(data.embedding);
+}
+
+// --- Ollama routing explanation ---
+// Asks the LLM to explain why a new ticket should go to the same team as the best match.
+// This gives your support team an auditable reason, not just a similarity score.
+async function explainRouting(incomingTicket, bestMatch) {
+  const response = await fetch(`${OLLAMA_BASE_URL}/api/generate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      model: CHAT_MODEL,
+      prompt: `You are a support ticket triage assistant. In one concise sentence, explain why the new ticket should be routed to the same team as the existing ticket.
+
+New ticket: "${incomingTicket.title}"
+Body: ${incomingTicket.body}
+
+Existing ticket: "${bestMatch.metadata?.title}"
+Assigned to: ${bestMatch.metadata?.assignee}
+
+One-sentence explanation:`,
+      stream: false,
+    }),
+  });
+  if (!response.ok) {
+    throw new Error(`Ollama generate failed (${response.status}): ${response.statusText}`);
   }
-  return vec;
+  const data = await response.json();
+  return data.response.trim();
 }
 
 // --- Sample support tickets (the kind you see every day) ---
@@ -128,22 +162,25 @@ const incomingTickets = [
 
 async function main() {
   console.log("=== Support Ticket Dedup & Routing ===\n");
+  console.log(`Ollama base URL : ${OLLAMA_BASE_URL}`);
+  console.log(`Embedding model : ${EMBEDDING_MODEL}`);
+  console.log(`Chat model      : ${CHAT_MODEL}\n`);
 
-  // Step 1: Create a vector database
-  // 128 dimensions to match our fake embeddings. In production, use 384 (MiniLM)
-  // or 1536 (OpenAI text-embedding-3-small).
+  // Step 1: Create a vector database.
+  // nomic-embed-text produces 768-dimensional vectors. Update this if you switch
+  // embedding models (e.g., mxbai-embed-large → 1024, OpenAI ada-002 → 1536).
   const db = new VectorDB({
-    dimensions: 128,
+    dimensions: 768,
     distanceMetric: 'Cosine',
   });
 
   // Step 2: Index all existing tickets
-  console.log(`Indexing ${existingTickets.length} existing tickets...\n`);
+  console.log(`Indexing ${existingTickets.length} existing tickets via Ollama embeddings...\n`);
 
   const ticketIds = [];
   for (const ticket of existingTickets) {
     const text = `${ticket.title} ${ticket.body}`;
-    const vector = fakeEmbed(text);
+    const vector = await embed(text);
 
     const id = await db.insert({
       vector,
@@ -156,9 +193,9 @@ async function main() {
       },
     });
     ticketIds.push(id);
+    process.stdout.write('.');
   }
-
-  console.log(`Indexed ${ticketIds.length} tickets.\n`);
+  console.log(`\n\nIndexed ${ticketIds.length} tickets.\n`);
   console.log("---\n");
 
   // Step 3: Process incoming tickets - find duplicates and route
@@ -166,7 +203,7 @@ async function main() {
     console.log(`NEW TICKET: "${incoming.title}"`);
     console.log(`  Body: ${incoming.body}\n`);
 
-    const queryVector = fakeEmbed(`${incoming.title} ${incoming.body}`);
+    const queryVector = await embed(`${incoming.title} ${incoming.body}`);
 
     // Search for similar tickets. k=3 means "give me the 3 closest matches".
     const results = await db.search({
@@ -174,9 +211,9 @@ async function main() {
       k: 3,
     });
 
-    // Score threshold: anything above 0.7 cosine similarity is likely a duplicate.
-    // This threshold depends on your embedding model - tune it with real data.
-    const DUPLICATE_THRESHOLD = 0.7;
+    // Score threshold: anything above 0.85 cosine similarity is likely a duplicate
+    // when using real embeddings. Tune this based on observed scores with your data.
+    const DUPLICATE_THRESHOLD = 0.85;
 
     const potentialDupes = results.filter(r => r.score >= DUPLICATE_THRESHOLD);
 
@@ -189,8 +226,10 @@ async function main() {
 
       // Auto-route: assign to the same team as the best matching ticket
       const bestMatch = potentialDupes[0];
+      const explanation = await explainRouting(incoming, bestMatch);
+
       console.log(`\n  → AUTO-ROUTE: Assign to ${bestMatch.metadata?.assignee}`);
-      console.log(`    (based on similarity to "${bestMatch.metadata?.title}")`);
+      console.log(`    Reason: ${explanation}`);
     } else {
       console.log("  ✓ No duplicates found. This is a new issue.");
       console.log("  → Route to triage queue for manual assignment.");
@@ -210,7 +249,7 @@ async function main() {
   // "Show me only open P0 tickets similar to this query"
   console.log("=== Filtered Search: Open P0 tickets related to 'auth' ===\n");
 
-  const authQuery = fakeEmbed("authentication login sign in error");
+  const authQuery = await embed("authentication login sign in error");
   const filtered = await db.search({
     vector: authQuery,
     k: 5,

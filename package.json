@@ -7,7 +7,8 @@
     "example:tickets": "node examples/01-support-ticket-search/index.mjs",
     "example:code": "node examples/02-codebase-search/index.mjs",
     "example:rag": "node examples/03-rag-doc-store/index.mjs",
-    "example:bdd": "node examples/04-bdd-converter/index.mjs"
+    "example:bdd": "node examples/04-bdd-converter/index.mjs",
+    "example:photos": "cd examples/05-photo-search && npm run dev"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.0.0",

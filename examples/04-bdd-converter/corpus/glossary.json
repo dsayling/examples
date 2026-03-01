@@ -1,0 +1,50 @@
+[
+  {
+    "term": "User",
+    "definition": "A registered member of the platform with a verified email address and an active session token."
+  },
+  {
+    "term": "Guest",
+    "definition": "An unregistered visitor browsing the storefront without an account or session."
+  },
+  {
+    "term": "Cart",
+    "definition": "A temporary, session-scoped collection of line items a user intends to purchase."
+  },
+  {
+    "term": "Checkout",
+    "definition": "The multi-step flow covering cart review, shipping address entry, payment method selection, and order confirmation."
+  },
+  {
+    "term": "Order",
+    "definition": "A confirmed purchase with a unique order ID, immutable line items, a status (pending/shipped/delivered/cancelled), and a payment record."
+  },
+  {
+    "term": "Product",
+    "definition": "A purchasable item identified by SKU with a price, stock level, category, and description."
+  },
+  {
+    "term": "Wishlist",
+    "definition": "A named, persistent list of products saved by a User for future purchase consideration."
+  },
+  {
+    "term": "Discount Code",
+    "definition": "A case-insensitive alphanumeric code that reduces the order subtotal by a fixed amount or percentage, subject to expiry and minimum-spend rules."
+  },
+  {
+    "term": "Return",
+    "definition": "A post-delivery request to send one or more line items back, triggering a refund or store credit after warehouse confirmation."
+  },
+  {
+    "term": "Review",
+    "definition": "A 1–5 star rating with optional text feedback that a verified purchaser submits for a specific product."
+  },
+  {
+    "term": "Stock Level",
+    "definition": "The current count of available units for a Product SKU. Zero stock makes the product unavailable for purchase."
+  },
+  {
+    "term": "Password Reset",
+    "definition": "A self-service flow where a User requests a time-limited reset link sent to their registered email, then sets a new password."
+  }
+]

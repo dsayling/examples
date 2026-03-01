@@ -10,6 +10,7 @@
     "example:bdd": "node examples/04-bdd-converter/index.mjs"
   },
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.0.0",
     "@langchain/core": "^0.3.0",
     "@langchain/ollama": "^0.2.0",
     "ruvector": "^0.1.0"

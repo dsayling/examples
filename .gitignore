@@ -1,0 +1,10 @@
+# Playwright test output
+.playwright-mcp/
+
+# Root-level screenshots from browser testing
+/*.png
+/*.jpg
+
+# Photo search sample images and exported index files
+examples/05-photo-search/exdata/
+photo-search-index*.json

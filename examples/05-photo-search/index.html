@@ -1,0 +1,549 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Private Photo Search — ruvector WASM</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      background: #0f1117;
+      color: #e2e8f0;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+
+    header {
+      padding: 14px 20px;
+      background: #1a1d27;
+      border-bottom: 1px solid #2d3148;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-shrink: 0;
+    }
+
+    header h1 { font-size: 1rem; font-weight: 600; color: #f1f5f9; }
+    header .subtitle { font-size: 0.75rem; color: #64748b; }
+    header .badge {
+      margin-left: auto;
+      font-size: 0.7rem;
+      background: #1e3a5f;
+      color: #93c5fd;
+      border: 1px solid #2563eb44;
+      padding: 2px 8px;
+      border-radius: 999px;
+    }
+
+    .layout {
+      display: grid;
+      grid-template-columns: 300px 1fr;
+      flex: 1;
+      overflow: hidden;
+    }
+
+    /* ── Left panel ── */
+    .left-panel {
+      background: #141720;
+      border-right: 1px solid #2d3148;
+      display: flex;
+      flex-direction: column;
+      overflow-y: auto;
+      padding: 16px;
+      gap: 16px;
+    }
+
+    .drop-zone {
+      border: 2px dashed #2d3148;
+      border-radius: 10px;
+      padding: 28px 16px;
+      text-align: center;
+      cursor: pointer;
+      transition: border-color 0.15s, background 0.15s;
+      position: relative;
+    }
+    .drop-zone:hover, .drop-zone.drag-over {
+      border-color: #6366f1;
+      background: #1e2035;
+    }
+    .drop-zone input[type="file"] {
+      position: absolute; inset: 0; opacity: 0; cursor: pointer;
+    }
+    .drop-zone .icon { font-size: 2rem; margin-bottom: 8px; }
+    .drop-zone p { font-size: 0.8rem; color: #94a3b8; line-height: 1.5; }
+    .drop-zone .hint { font-size: 0.7rem; color: #475569; margin-top: 6px; }
+
+    /* Progress bar */
+    .model-status {
+      background: #1a1d27;
+      border: 1px solid #2d3148;
+      border-radius: 8px;
+      padding: 12px;
+    }
+    .model-status .label {
+      font-size: 0.75rem;
+      color: #94a3b8;
+      margin-bottom: 8px;
+      display: flex;
+      justify-content: space-between;
+    }
+    .progress-bar {
+      height: 4px;
+      background: #2d3148;
+      border-radius: 2px;
+      overflow: hidden;
+    }
+    .progress-bar .fill {
+      height: 100%;
+      background: linear-gradient(90deg, #6366f1, #8b5cf6);
+      border-radius: 2px;
+      width: 0%;
+      transition: width 0.3s;
+    }
+    .model-status .status-text {
+      font-size: 0.7rem;
+      color: #475569;
+      margin-top: 6px;
+    }
+
+    /* Stats */
+    .stats {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+    .stat-card {
+      background: #1a1d27;
+      border: 1px solid #2d3148;
+      border-radius: 8px;
+      padding: 10px 12px;
+    }
+    .stat-card .num { font-size: 1.4rem; font-weight: 700; color: #818cf8; }
+    .stat-card .lbl { font-size: 0.65rem; color: #64748b; text-transform: uppercase; letter-spacing: 0.05em; margin-top: 2px; }
+
+    /* Ingestion progress */
+    .ingest-progress {
+      font-size: 0.75rem;
+      color: #94a3b8;
+      background: #1a1d27;
+      border: 1px solid #2d3148;
+      border-radius: 8px;
+      padding: 10px 12px;
+      display: none;
+    }
+    .ingest-progress.active { display: block; }
+    .ingest-progress .ingest-bar { margin-top: 6px; }
+
+    .clear-btn {
+      background: transparent;
+      border: 1px solid #3f3f5a;
+      color: #64748b;
+      padding: 8px;
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 0.75rem;
+      transition: all 0.15s;
+      width: 100%;
+    }
+    .clear-btn:hover { border-color: #ef4444; color: #ef4444; }
+
+    .io-btns {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+      margin-top: auto;
+    }
+    .io-btn {
+      background: transparent;
+      border: 1px solid #3f3f5a;
+      color: #64748b;
+      padding: 8px;
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 0.75rem;
+      transition: all 0.15s;
+      text-align: center;
+    }
+    .io-btn:hover { border-color: #6366f1; color: #a5b4fc; }
+
+    /* ── Right panel ── */
+    .right-panel {
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    /* ── Tab bar ── */
+    .tab-bar {
+      display: flex;
+      background: #141720;
+      border-bottom: 1px solid #2d3148;
+      padding: 0 16px;
+      flex-shrink: 0;
+    }
+    .tab {
+      background: transparent;
+      border: none;
+      border-bottom: 2px solid transparent;
+      color: #64748b;
+      cursor: pointer;
+      font-size: 0.85rem;
+      padding: 12px 16px;
+      transition: color 0.15s, border-color 0.15s;
+    }
+    .tab:hover { color: #94a3b8; }
+    .tab.tab-active { color: #a5b4fc; border-bottom-color: #6366f1; }
+
+    /* ── Search panel ── */
+    #searchPanel {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    .search-bar {
+      padding: 12px 20px;
+      background: #141720;
+      border-bottom: 1px solid #2d3148;
+      flex-shrink: 0;
+    }
+
+    /* Chip row: chips + text input side-by-side */
+    .chip-row {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+      background: #1a1d27;
+      border: 1px solid #2d3148;
+      border-radius: 8px;
+      padding: 6px 12px;
+      min-height: 42px;
+      cursor: text;
+      transition: border-color 0.15s;
+    }
+    .chip-row:focus-within { border-color: #6366f1; }
+
+    .chips-area {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      align-items: center;
+    }
+
+    .chip-row input {
+      flex: 1;
+      min-width: 120px;
+      background: transparent;
+      border: none;
+      color: #e2e8f0;
+      font-size: 0.9rem;
+      outline: none;
+      padding: 4px 0;
+    }
+    .chip-row input::placeholder { color: #475569; }
+    .chip-row input:disabled { opacity: 0.4; cursor: not-allowed; }
+
+    /* Chip pills */
+    .chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      border-radius: 999px;
+      padding: 2px 8px;
+      font-size: 0.75rem;
+      user-select: none;
+    }
+    .chip-pos {
+      background: #1e2d5e;
+      border: 1px solid #3b4fb8;
+      color: #a5b4fc;
+    }
+    .chip-neg {
+      background: #3b1e1e;
+      border: 1px solid #b83b3b;
+      color: #fca5a5;
+    }
+    .chip-label { cursor: pointer; }
+    .chip-remove {
+      cursor: pointer;
+      opacity: 0.6;
+      font-size: 0.9rem;
+      line-height: 1;
+    }
+    .chip-remove:hover { opacity: 1; }
+
+    /* Chip action buttons */
+    .chip-actions {
+      display: flex;
+      gap: 6px;
+      margin-top: 8px;
+    }
+    .chip-action-btn {
+      background: transparent;
+      border: 1px solid #2d3148;
+      color: #64748b;
+      padding: 4px 12px;
+      border-radius: 4px;
+      cursor: pointer;
+      font-size: 0.75rem;
+      transition: all 0.15s;
+    }
+    .chip-action-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+    .chip-pos-btn:not(:disabled):hover { border-color: #6366f1; color: #a5b4fc; }
+    .chip-neg-btn:not(:disabled):hover { border-color: #ef4444; color: #fca5a5; }
+
+    .search-hint {
+      font-size: 0.7rem;
+      color: #475569;
+      margin-top: 6px;
+    }
+
+    .results-area {
+      flex: 1;
+      overflow-y: auto;
+      padding: 16px 20px;
+    }
+
+    .empty-state {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      height: 100%;
+      color: #334155;
+      text-align: center;
+      gap: 12px;
+    }
+    .empty-state .big-icon { font-size: 4rem; }
+    .empty-state p { font-size: 0.875rem; max-width: 320px; line-height: 1.6; }
+
+    .results-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+      gap: 12px;
+    }
+
+    .result-card {
+      background: #1a1d27;
+      border: 1px solid #2d3148;
+      border-radius: 10px;
+      overflow: hidden;
+      cursor: pointer;
+      transition: border-color 0.15s, transform 0.1s;
+    }
+    .result-card:hover { border-color: #6366f1; transform: translateY(-1px); }
+
+    .result-card .thumb-wrap {
+      position: relative;
+      aspect-ratio: 1;
+      background: #0f1117;
+      overflow: hidden;
+    }
+    .result-card .thumb-wrap img {
+      width: 100%; height: 100%;
+      object-fit: cover;
+    }
+    .result-card .score-badge {
+      position: absolute;
+      top: 6px; right: 6px;
+      background: rgba(0,0,0,0.75);
+      color: #a5b4fc;
+      font-size: 0.65rem;
+      font-weight: 600;
+      padding: 2px 6px;
+      border-radius: 4px;
+      backdrop-filter: blur(4px);
+    }
+    .result-card .time-badge {
+      position: absolute;
+      bottom: 6px; left: 6px;
+      background: rgba(0,0,0,0.75);
+      color: #94a3b8;
+      font-size: 0.65rem;
+      padding: 2px 6px;
+      border-radius: 4px;
+      backdrop-filter: blur(4px);
+    }
+
+    .result-card .card-body {
+      padding: 8px 10px;
+    }
+    .result-card .filename {
+      font-size: 0.72rem;
+      color: #94a3b8;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      margin-bottom: 6px;
+    }
+    .result-card .similar-btn {
+      width: 100%;
+      background: transparent;
+      border: 1px solid #2d3148;
+      color: #64748b;
+      font-size: 0.7rem;
+      padding: 4px;
+      border-radius: 4px;
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+    .result-card .similar-btn:hover {
+      border-color: #6366f1;
+      color: #a5b4fc;
+    }
+
+    /* ── Albums panel ── */
+    #albumsPanel {
+      flex: 1;
+      overflow-y: auto;
+      padding: 16px 20px;
+    }
+
+    .albums-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+      gap: 12px;
+    }
+
+    .album-card {
+      background: #1a1d27;
+      border: 1px solid #2d3148;
+      border-radius: 10px;
+      overflow: hidden;
+      cursor: pointer;
+      transition: border-color 0.15s, transform 0.1s;
+    }
+    .album-card:hover { border-color: #6366f1; transform: translateY(-1px); }
+
+    /* 2×2 thumbnail grid */
+    .album-preview {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      aspect-ratio: 1;
+      overflow: hidden;
+    }
+    .album-preview img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+    }
+
+    .album-info {
+      padding: 8px 10px;
+      font-size: 0.75rem;
+      color: #94a3b8;
+    }
+
+    .empty-albums {
+      color: #334155;
+      font-size: 0.875rem;
+      padding: 40px;
+      text-align: center;
+    }
+
+    /* Scrollbar */
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: #2d3148; border-radius: 3px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>Private Photo &amp; Video Search</h1>
+      <div class="subtitle">CLIP embeddings · ruvector WASM · runs 100% in your browser</div>
+    </div>
+    <span class="badge">No data leaves your device</span>
+  </header>
+
+  <div class="layout">
+    <!-- Left panel -->
+    <div class="left-panel">
+      <div class="drop-zone" id="dropZone">
+        <input type="file" id="fileInput" multiple accept="image/*,video/*" />
+        <div class="icon">📂</div>
+        <p>Drop photos &amp; videos here<br/>or click to pick files</p>
+        <div class="hint">JPEG · PNG · WebP · MP4 · WebM · MOV</div>
+      </div>
+
+      <div class="model-status" id="modelStatus">
+        <div class="label">
+          <span id="modelLabel">Loading models…</span>
+          <span id="modelPct">0%</span>
+        </div>
+        <div class="progress-bar"><div class="fill" id="modelFill"></div></div>
+        <div class="status-text" id="modelStatusText">Waiting for first file…</div>
+      </div>
+
+      <div class="stats">
+        <div class="stat-card">
+          <div class="num" id="statImages">0</div>
+          <div class="lbl">Photos</div>
+        </div>
+        <div class="stat-card">
+          <div class="num" id="statFrames">0</div>
+          <div class="lbl">Video frames</div>
+        </div>
+      </div>
+
+      <div class="ingest-progress" id="ingestProgress">
+        <span id="ingestText">Processing…</span>
+        <div class="progress-bar ingest-bar"><div class="fill" id="ingestFill"></div></div>
+      </div>
+
+      <div class="io-btns">
+        <button class="io-btn" id="exportBtn">Export index</button>
+        <label class="io-btn">
+          Import index
+          <input type="file" id="importInput" accept=".json" style="display:none" />
+        </label>
+      </div>
+
+      <button class="clear-btn" id="clearBtn">Clear index &amp; start over</button>
+    </div>
+
+    <!-- Right panel -->
+    <div class="right-panel">
+      <div class="tab-bar">
+        <button class="tab tab-active" id="tabSearch">Search</button>
+        <button class="tab" id="tabAlbums">Albums</button>
+      </div>
+
+      <!-- Search panel -->
+      <div id="searchPanel">
+        <div class="search-bar">
+          <div class="chip-row">
+            <div class="chips-area" id="chipsArea"></div>
+            <input type="text" id="chipInput"
+              placeholder="Type concept, press Enter to include…" disabled />
+          </div>
+          <div class="chip-actions">
+            <button class="chip-action-btn chip-pos-btn" id="addPositiveBtn" disabled>+ Include</button>
+            <button class="chip-action-btn chip-neg-btn" id="addNegativeBtn" disabled>− Exclude</button>
+          </div>
+          <div class="search-hint" id="searchHint">Add photos or videos to enable search</div>
+        </div>
+        <div class="results-area" id="resultsArea">
+          <div class="empty-state" id="emptyState">
+            <div class="big-icon">🔍</div>
+            <p>Drop photos or videos on the left to build your private index, then search with natural language.</p>
+          </div>
+          <div class="results-grid" id="resultsGrid" style="display:none"></div>
+        </div>
+      </div>
+
+      <!-- Albums panel -->
+      <div id="albumsPanel" style="display:none">
+        <div class="albums-grid" id="albumsGrid"></div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>

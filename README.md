@@ -23,12 +23,24 @@ gets better the more you use it.
 Think of it like Google's search ranking, but local, private, and for your
 specific data.
 
-## The 3 examples
+## Prerequisites
 
-Each example is a standalone script that demonstrates a real-world use case.
-They use fake embeddings so you can read and understand the flow without
-needing to install a model. In production, swap `fakeEmbed()` for a real
-embedding model (see notes in each file).
+All examples use [Ollama](https://ollama.com) for local embeddings and LLM
+inference. Nothing leaves your machine.
+
+```bash
+# Install Ollama, then pull the two models used across all examples:
+ollama pull nomic-embed-text   # 768-dim embeddings (~274 MB)
+ollama pull llama3.2           # chat/generation model (~2 GB)
+```
+
+Examples 1–3 call Ollama directly via `fetch`. Example 4 uses
+**LangChain TypeScript** (`@langchain/ollama`) as the model and embeddings
+interface, so the provider can be swapped in one place.
+
+## The 4 examples
+
+Each example is a standalone script demonstrating a real-world use case.
 
 ### Example 1: Support Ticket Dedup & Routing
 
@@ -38,13 +50,14 @@ embedding model (see notes in each file).
 duplicates. Engineers waste time triaging the same issues.
 
 **What it does:**
-- Indexes support tickets as vectors with metadata (priority, category, assignee)
-- When a new ticket arrives, searches for similar existing tickets
-- Flags potential duplicates and auto-routes to the right team
+- Embeds existing tickets with **Ollama** (`nomic-embed-text`, 768 dims)
+- When a new ticket arrives, searches ruvector for similar existing tickets
+- Flags potential duplicates above a cosine similarity threshold
+- Calls **Ollama** (`llama3.2`) to generate a one-sentence routing explanation
 
 **Why vectors beat text search:** "Login broken on Chrome" and "Can't sign in
-using Google Chrome" are the same issue. `LIKE '%login%'` misses this entirely.
-Vector search catches it because the *meaning* is similar.
+using Google Chrome" are the same issue. `LIKE '%login%'` misses it. Vector
+search catches it because the *meaning* is similar.
 
 ```
 npm run example:tickets
@@ -92,43 +105,76 @@ you retrieve relevant context at query time and pass it to the model.
 npm run example:rag
 ```
 
-## Swapping in real embeddings
+### Example 4: Requirements & Spec → BDD Converter
 
-Every example uses a `fakeEmbed()` function. To use real embeddings:
+**File:** `examples/04-bdd-converter/index.mjs`
 
-```js
-// Option A: Local model via transformers.js (free, private, ~384 dimensions)
-import { pipeline } from '@xenova/transformers';
-const embedder = await pipeline('feature-extraction', 'Xenova/all-MiniLM-L6-v2');
+**The problem:** Teams write requirements in plain language (user stories,
+acceptance criteria, spec docs) but need them in BDD format
+(Feature/Scenario/Given-When-Then) for automated testing. Converting
+manually is slow and produces inconsistent scenarios that duplicate existing
+step definitions or ignore the domain glossary.
 
-async function embed(text) {
-  const output = await embedder(text, { pooling: 'mean', normalize: true });
-  return new Float32Array(output.data);
-}
+**What it does:**
+- Loads a **domain glossary** into ruvector — precise definitions for terms
+  like "User", "Checkout", "Discount Code" — so the LLM speaks your language
+- Loads **existing BDD step definitions** into ruvector — Given/When/Then steps
+  your team has already implemented in test code
+- For each incoming requirement:
+  1. Retrieves the most relevant glossary terms (semantic search in ruvector)
+  2. Finds the most relevant reusable steps (semantic search in ruvector)
+  3. Feeds both into a **LangChain** prompt chain → **ChatOllama** → Gherkin output
 
-// Option B: OpenAI API (paid, 1536 dimensions)
-async function embed(text) {
-  const res = await fetch('https://api.openai.com/v1/embeddings', {
-    method: 'POST',
-    headers: {
-      'Authorization': `Bearer ${process.env.OPENAI_API_KEY}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({ input: text, model: 'text-embedding-3-small' }),
-  });
-  const data = await res.json();
-  return new Float32Array(data.data[0].embedding);
-}
+**Why ruvector + LangChain together:**
+- ruvector retrieves the right context: "proceed to payment" matches
+  "When I proceed to checkout" semantically, not just by keyword
+- LangChain structures the LLM interaction with typed prompt templates and
+  output parsers, making the provider swappable without touching glue code
+- Everything runs locally via Ollama — specs never leave your machine
+
+```
+npm run example:bdd
 ```
 
-When switching to real embeddings, update the `dimensions` in each example's
-`new VectorDB()` call to match the model (384 for MiniLM, 1536 for OpenAI).
+**Deploying to production?** See
+[`examples/04-bdd-converter/DEPLOYMENT.md`](examples/04-bdd-converter/DEPLOYMENT.md)
+for a full guide covering Cloud Run, what to do with the in-memory ruvector
+index, whether you need a database, replacing Ollama with managed APIs, and a
+cost estimate for a real internal tool.
+
+**Swapping the LLM or embedding provider** (in `index.mjs`):
+
+```js
+// Current: Ollama (local)
+import { OllamaEmbeddings, ChatOllama } from '@langchain/ollama';
+const embeddings = new OllamaEmbeddings({ model: 'nomic-embed-text' });
+const llm = new ChatOllama({ model: 'llama3.2' });
+
+// Swap to OpenAI — change these two lines, nothing else
+import { OpenAIEmbeddings } from '@langchain/openai';
+import { ChatOpenAI } from '@langchain/openai';
+const embeddings = new OpenAIEmbeddings({ model: 'text-embedding-3-small' }); // 1536 dims → update VectorDB
+const llm = new ChatOpenAI({ model: 'gpt-4o-mini' });
+```
 
 ## Install & run
 
 ```bash
 npm install
+
+# Requires Ollama running with nomic-embed-text + llama3.2 pulled
 npm run example:tickets
+npm run example:bdd
+
+# Examples 2 & 3 still use fake embeddings (no Ollama required)
 npm run example:code
 npm run example:rag
 ```
+
+## Environment variables
+
+| Variable | Default | Description |
+|---|---|---|
+| `OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama server URL |
+| `OLLAMA_EMBED_MODEL` | `nomic-embed-text` | Embedding model name |
+| `OLLAMA_CHAT_MODEL` | `llama3.2` | Chat/generation model name |

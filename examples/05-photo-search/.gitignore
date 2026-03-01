@@ -1,0 +1,5 @@
+node_modules/
+dist/
+
+# CLIP model weights — download with: npm run download:models
+public/models/

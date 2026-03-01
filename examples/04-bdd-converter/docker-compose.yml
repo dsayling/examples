@@ -67,6 +67,25 @@ services:
       timeout: 5s
       retries: 12
 
+  # ── Ollama model bootstrap ─────────────────────────────────────────────────
+  # Pulls nomic-embed-text and llama3.2 into the ollama-models volume before
+  # the app starts. Re-running is idempotent — already-cached models are skipped.
+  ollama-init:
+    image: ollama/ollama:latest
+    depends_on:
+      ollama:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c "
+        ollama pull nomic-embed-text &&
+        ollama pull llama3.2 &&
+        echo 'Models ready.'
+      "
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+    volumes:
+      - ollama-models:/root/.ollama
+
   # ── BDD converter app ──────────────────────────────────────────────────────
   # Built from the Dockerfile in this directory.
   # The ruvector-index volume keeps the index directories alive across restarts
@@ -93,8 +112,8 @@ services:
     depends_on:
       minio-init:
         condition: service_completed_successfully
-      ollama:
-        condition: service_healthy
+      ollama-init:
+        condition: service_completed_successfully
     # Give the app up to 30 s to snapshot on graceful shutdown before Docker
     # force-kills it. The default is 10 s which may not be enough on first run.
     stop_grace_period: 30s
@@ -103,7 +122,7 @@ services:
       interval: 10s
       timeout: 5s
       retries: 30
-      start_period: 120s    # first run needs to pull models + embed corpus
+      start_period: 120s    # first run needs to embed corpus (models already pulled by ollama-init)
 
 volumes:
   minio-data:       # MinIO object storage — corpus JSON + index snapshots + feedback log

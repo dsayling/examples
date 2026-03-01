@@ -18,6 +18,7 @@ import {
   GetObjectCommand,
   PutObjectCommand,
   HeadObjectCommand,
+  ListObjectsV2Command,
 } from '@aws-sdk/client-s3';
 import { Readable } from 'node:stream';
 import { buffer } from 'node:stream/consumers';
@@ -84,6 +85,25 @@ export async function append(key, record) {
   const line     = JSON.stringify(record) + '\n';
   const combined = existing ? Buffer.concat([existing, Buffer.from(line)]) : Buffer.from(line);
   await upload(key, combined);
+}
+
+/**
+ * List all objects under a prefix, returning key, size, and lastModified.
+ * Results are sorted newest-first.
+ */
+export async function list(prefix) {
+  const results = [];
+  let token;
+  do {
+    const res = await client.send(new ListObjectsV2Command({
+      Bucket: STORAGE_BUCKET, Prefix: prefix, ContinuationToken: token,
+    }));
+    for (const obj of res.Contents ?? []) {
+      results.push({ key: obj.Key, size: obj.Size, lastModified: obj.LastModified });
+    }
+    token = res.IsTruncated ? res.NextContinuationToken : undefined;
+  } while (token);
+  return results.sort((a, b) => b.lastModified - a.lastModified);
 }
 
 /**

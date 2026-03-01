@@ -37,7 +37,7 @@ import { ChatOllama } from '@langchain/ollama';
 import { ChatPromptTemplate } from '@langchain/core/prompts';
 import { StringOutputParser } from '@langchain/core/output_parsers';
 import { readFileSync, existsSync, mkdirSync } from 'node:fs';
-import { readdir, readFile, writeFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { join, dirname } from 'node:path';
@@ -153,11 +153,8 @@ export async function restoreIndexes() {
   if (!paths) return false;
 
   // If the volume already has data from a previous run, use it directly.
-  const glossaryFiles = existsSync(paths.glossary)
-    ? await readdir(paths.glossary).catch(() => [])
-    : [];
-  if (glossaryFiles.length > 0) {
-    console.log('Index directories found on volume — skipping restore from bucket.');
+  if (existsSync(paths.glossary)) {
+    console.log('Index files found on volume — skipping restore from bucket.');
     return true;
   }
 
@@ -190,8 +187,7 @@ export async function buildIndexes() {
   const paths = indexPaths();
 
   if (paths) {
-    mkdirSync(paths.glossary, { recursive: true });
-    mkdirSync(paths.steps,    { recursive: true });
+    mkdirSync(DATA_DIR, { recursive: true });
   }
 
   const glossaryDB = new VectorDB({

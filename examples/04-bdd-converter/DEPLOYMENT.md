@@ -58,10 +58,13 @@ bdd-corpus/
 │   ├── glossary.json        ← source-of-truth domain glossary
 │   └── steps.json           ← source-of-truth BDD step library
 ├── index/
-│   ├── glossary.tar.gz      ← ruvector directory snapshot (includes learned weights)
-│   └── steps.tar.gz         ← ruvector directory snapshot (includes learned weights)
-└── feedback/
-    └── events.jsonl         ← append-only log of accepted scenarios
+│   ├── glossary.tar.gz      ← ruvector file snapshot (includes learned weights)
+│   └── steps.tar.gz         ← ruvector file snapshot (includes learned weights)
+├── feedback/
+│   └── events.jsonl         ← append-only log: queryId, scenarioKey, acceptedScenario, timestamp
+└── scenarios/
+    └── {reqId}/
+        └── {isoTimestamp}.feature  ← raw Gherkin, one file per /convert call
 ```
 
 **Corpus data** changes when the team edits the glossary or step library —
@@ -84,13 +87,13 @@ If the index is ever lost, the feedback log is the source of truth to replay.
 ruvector uses **memory-mapped files** (`memmap2`) for vector data. mmap
 requires a real local filesystem. Cloud Storage FUSE doesn't support mmap
 reliably, so you can't point `storagePath` directly at a mounted GCS bucket.
-The index directories must live on local disk (`/tmp` or a Docker named volume),
+The index files must live on local disk (`/tmp` or a Docker named volume),
 which both Cloud Run and GCE provide.
 
 ### How the index survives deployments
 
 ruvector's `storagePath` constructor option writes all index data — including
-the GNN learned weights — to a local directory automatically. No explicit
+the GNN learned weights — to a local file automatically. No explicit
 `save()` calls are needed. To make that survive a container stop:
 
 ```
@@ -104,7 +107,7 @@ the GNN learned weights — to a local directory automatically. No explicit
 │       (embed + insert) → upload fresh snapshot      │
 │                                                     │
 │  Container receives SIGTERM (deploy / scale-down)   │
-│    1. tar the storagePath directories               │
+│    1. tar the storagePath files                     │
 │    2. Upload to index/*.tar.gz in bucket            │
 │    3. Exit                                          │
 │                                                     │
@@ -150,20 +153,21 @@ on every start.
 
 ## The vector DB options
 
-The current code creates `VectorDB` with `storagePath` set to a local directory
+The current code creates `VectorDB` with `storagePath` set to a local file path
 (see above). Here are the three deployment approaches in order of complexity:
 
 ---
 
-### Option 1 — Re-index on startup from bucket (simplest, no storagePath)
+### Option 1 — Re-index on startup (not recommended — loses learned state)
 
-The corpus here is small: 12 glossary terms and ~35 step definitions. Re-embedding
-them takes roughly 2–4 seconds and costs fractions of a cent. Skip `storagePath`
-entirely and keep the index in-memory, rebuilding it from corpus JSON on each
-cold start. No snapshots, no restore logic — just download JSON, embed, serve.
+Skipping `storagePath` keeps the index in memory and rebuilds it from corpus
+JSON on every cold start. This **permanently loses all GNN learned weights**
+each time the container stops. Any relevance improvements ruvector accumulates
+from feedback are discarded. Don't use this for anything you want to improve
+over time.
 
-**When it stops working:** corpus grows to thousands of items, or the embedding
-API cost per cold start becomes meaningful.
+It's only reasonable for quick throwaway experiments where the corpus is tiny
+and you don't care about learned ranking.
 
 ---
 
@@ -224,7 +228,10 @@ local S3-compatible bucket — the same `storage.mjs` code that talks to MinIO
 will talk to GCS in production (GCS supports the S3 API; swap the endpoint
 and credentials in `.env`).
 
-```
+```bash
+# Generate package-lock.json if it doesn't exist (required by npm ci in the Dockerfile)
+npm install --package-lock-only   # or: npm install
+
 docker compose up --build
 ```
 
@@ -234,12 +241,14 @@ What this starts:
 - **minio-init** — one-shot container that creates the `bdd-corpus` bucket and
   uploads `corpus/glossary.json` and `corpus/steps.json`
 - **Ollama** — local LLM inference at `http://localhost:11434`
+- **ollama-init** — one-shot container that pulls `nomic-embed-text` (~274 MB)
+  and `llama3.2` (~2 GB) into the `ollama-models` volume before the app starts
 - **app** — the BDD converter service at `http://localhost:8080`
 
-**First run** (no models, no snapshot): Ollama pulls `nomic-embed-text` and
-`llama3.2`, the app embeds the corpus and uploads a snapshot to MinIO. Takes
-a few minutes depending on your connection. Subsequent starts load the snapshot
-in seconds.
+**First run** (no models, no snapshot): `ollama-init` pulls the models (this is
+the slow part — 2–3 GB depending on your connection), then the app embeds the
+corpus and uploads a snapshot to MinIO. Subsequent starts load the snapshot
+in seconds with no model re-download.
 
 **Verifying persistence works:**
 
@@ -250,10 +259,14 @@ docker compose up --build
 # 2. Wait for /health to return 200
 curl http://localhost:8080/health
 
-# 3. Convert a requirement
+# 3. Convert a requirement — response is JSON { id, scenarioKey, gherkin }
 curl -s -X POST http://localhost:8080/convert \
   -H 'Content-Type: application/json' \
   -d '{"id":"REQ-001","title":"Password Reset","spec":"Users can reset their password via email link."}' \
+  | node -e "const d=JSON.parse(require('fs').readFileSync('/dev/stdin','utf8')); console.log(d.gherkin)"
+
+# Or with jq:
+# curl -s … | jq -r .gherkin
 
 # 4. Shut down — this triggers the SIGTERM snapshot
 docker compose down
@@ -263,7 +276,7 @@ docker compose down
 
 # 6. Restart (simulates a code redeployment)
 docker compose up
-# Watch the logs — it should say "Index directories found on volume" and start in seconds
+# Watch the logs — it should say "Index files found on volume" and start in seconds
 
 # 7. Delete volumes (simulates a fresh machine / first deploy)
 docker compose down -v
@@ -333,7 +346,7 @@ keeps the index resident and learning continuously between snapshots.
 | Component | Usage | Monthly cost |
 |---|---|---|
 | Cloud Run | 10k requests/month, 1s avg, 512 MB, min 1 instance | ~$15–20 |
-| Vertex AI embeddings (`text-embedding-004`) | 47 items × first-run only (snapshot after) | < $0.01 |
+| Vertex AI embeddings (`text-embedding-004`) | 44 items × first-run only (snapshot after) | < $0.01 |
 | Vertex AI generation (`gemini-1.5-flash`) | 10k reqs × ~2k tokens in/out | ~$5–10 |
 | Cloud Storage | < 10 MB total (corpus + snapshots + feedback log) | < $0.01 |
 | Cloud SQL (Option 3) | db-f1-micro, 10 GB | ~$10–25 |

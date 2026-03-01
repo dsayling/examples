@@ -2,33 +2,47 @@
  * main.js — UI coordination for private photo & video semantic search
  *
  * State:
- *   allItems — in-memory array of { key, embedding: Float32Array, metadata }
- *              populated from IndexedDB on startup, extended as new files arrive
+ *   allItems    — in-memory array of { key, embedding: Float32Array, metadata }
+ *                 populated from IndexedDB on startup, extended as new files arrive
+ *   chips       — [{ text, sign: 1|-1, embedding: Float32Array }]
+ *                 additive/subtractive concept chips forming the query
+ *   imageSeedVec — Float32Array set by "Find similar"; bypasses chips when set
  *
  * Startup sequence:
  *   1. loadAllEmbeddings() → populate allItems
  *   2. Update index stats
- *   3. Enable search input if allItems.length > 0
+ *   3. Enable chip input if allItems.length > 0
  *
  * File ingestion (drop / pick):
  *   Images → send embedImage to worker → saveEmbedding → push to allItems
  *   Videos → extractFrames → per frame: send embedImage → saveEmbedding
  *
- * Search (debounced 300ms):
- *   embedText → search() → rerank() → render grid
+ * Search:
+ *   Enter on chipInput → addChip(+1)
+ *   Shift+Enter        → addChip(-1)
+ *   combineChips() → search() → rerank() → render grid
  *
  * Click on result → saveFeedback → rerank() → re-render
- * "Find similar" → use item.embedding as queryVec (skip text encoding)
+ * "Find similar"  → use item.embedding as imageSeedVec (skip chips)
+ * Albums tab      → clusterItems(allItems, k) → render album cards
  */
 
 import { extractFrames, formatTimestamp } from './frames.js'
 import { saveEmbedding, loadAllEmbeddings, hasEmbedding, saveFeedback, loadFeedback, clearAll, exportAll, importAll } from './store.js'
-import { search, rerank } from './search.js'
+import { search, rerank, combineChips, clusterItems } from './search.js'
 
 // ── In-memory index ──────────────────────────────────────────────────────────
-let allItems = []       // { key, embedding: Float32Array, metadata }
-let queryVec = null     // last text/image query vector
+let allItems     = []    // { key, embedding: Float32Array, metadata }
+let chips        = []    // { text, sign: 1|-1, embedding: Float32Array }
+let imageSeedVec = null  // set by "Find similar"; overrides chips
+let activeTab    = 'search'
 let searchDebounce = null
+
+/** Returns the current effective query vector, or null if nothing is set. */
+function buildQueryVec() {
+  if (chips.length) return combineChips(chips)
+  return imageSeedVec
+}
 
 // ── Worker ───────────────────────────────────────────────────────────────────
 const worker = new Worker(new URL('./clip.worker.js', import.meta.url), { type: 'module' })
@@ -81,13 +95,11 @@ function updateModelProgress(file, status, progress) {
   if (status === 'initiate' || status === 'download') filesInitiated.add(file)
   if (status === 'done' || status === 'ready')        filesDone.add(file)
 
-  const total    = filesInitiated.size
-  const done     = filesDone.size
-  // If progress is available (content-length known), blend it in for the active file.
-  // Otherwise fall back to counting completed files.
-  const filePct  = (progress > 0 && status === 'download') ? progress : (status === 'done' ? 100 : 0)
-  const overall  = total === 0 ? 0 : Math.round(((done * 100) + filePct) / Math.max(total, 1))
-  const clamped  = Math.min(overall, 100)
+  const total   = filesInitiated.size
+  const done    = filesDone.size
+  const filePct = (progress > 0 && status === 'download') ? progress : (status === 'done' ? 100 : 0)
+  const overall = total === 0 ? 0 : Math.round(((done * 100) + filePct) / Math.max(total, 1))
+  const clamped = Math.min(overall, 100)
 
   modelFill.style.width = `${clamped}%`
   modelPct.textContent  = `${clamped}%`
@@ -112,38 +124,114 @@ function updateStats() {
   statFrames.textContent = frames
 }
 
-// ── Search UI ─────────────────────────────────────────────────────────────────
-const searchInput = document.getElementById('searchInput')
-const searchHint  = document.getElementById('searchHint')
-const emptyState  = document.getElementById('emptyState')
-const resultsGrid = document.getElementById('resultsGrid')
+// ── Chip / search UI ──────────────────────────────────────────────────────────
+const chipInput      = document.getElementById('chipInput')
+const addPositiveBtn = document.getElementById('addPositiveBtn')
+const addNegativeBtn = document.getElementById('addNegativeBtn')
+const chipsArea      = document.getElementById('chipsArea')
+const searchHint     = document.getElementById('searchHint')
+const emptyState     = document.getElementById('emptyState')
+const resultsGrid    = document.getElementById('resultsGrid')
 
 function enableSearch() {
-  searchInput.disabled = false
-  searchHint.textContent = `${allItems.length} items indexed — try "sunset", "dog", "indoor scene"…`
+  chipInput.disabled      = false
+  addPositiveBtn.disabled = false
+  addNegativeBtn.disabled = false
+  searchHint.textContent  = `${allItems.length} items indexed — type concept + Enter to include, Shift+Enter to exclude`
 }
 
-searchInput.addEventListener('input', () => {
-  clearTimeout(searchDebounce)
-  const q = searchInput.value.trim()
-  if (!q) {
-    showEmpty()
-    return
-  }
-  searchDebounce = setTimeout(() => runTextSearch(q), 300)
-})
+/** Render chip pills from the current chips array. */
+function renderChips() {
+  chipsArea.innerHTML = ''
+  chips.forEach((chip, i) => {
+    const el = document.createElement('span')
+    el.className = `chip ${chip.sign > 0 ? 'chip-pos' : 'chip-neg'}`
 
-async function runTextSearch(text) {
-  queryVec = await workerRequest({ type: 'embedText', text })
+    const label = document.createElement('span')
+    label.className = 'chip-label'
+    label.textContent = `${chip.sign > 0 ? '+' : '−'} ${chip.text}`
+    label.addEventListener('click', () => {
+      chips[i].sign *= -1
+      renderChips()
+      triggerSearch()
+    })
+
+    const remove = document.createElement('span')
+    remove.className = 'chip-remove'
+    remove.textContent = '×'
+    remove.addEventListener('click', (e) => {
+      e.stopPropagation()
+      chips.splice(i, 1)
+      renderChips()
+      triggerSearch()
+    })
+
+    el.appendChild(label)
+    el.appendChild(remove)
+    chipsArea.appendChild(el)
+  })
+}
+
+/** Embed text via worker, push chip, trigger search. */
+async function addChip(text, sign) {
+  text = text.trim()
+  if (!text) return
+  chipInput.value = ''
+  const embedding = await workerRequest({ type: 'embedText', text })
+  chips.push({ text, sign, embedding })
+  imageSeedVec = null   // chips override any "Find similar" seed
+  renderChips()
   await renderResults()
 }
 
-async function renderResults() {
-  if (!queryVec || !allItems.length) { showEmpty(); return }
+function triggerSearch() {
+  clearTimeout(searchDebounce)
+  searchDebounce = setTimeout(() => renderResults(), 100)
+}
 
-  const top = search(queryVec, allItems, 24)
-  const fb  = await loadFeedback()
-  const ranked = rerank(queryVec, top, fb)
+chipInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault()
+    addChip(chipInput.value, e.shiftKey ? -1 : 1)
+  }
+})
+
+addPositiveBtn.addEventListener('click', () => addChip(chipInput.value, 1))
+addNegativeBtn.addEventListener('click', () => addChip(chipInput.value, -1))
+
+// ── Tab switching ─────────────────────────────────────────────────────────────
+const searchPanel = document.getElementById('searchPanel')
+const albumsPanel = document.getElementById('albumsPanel')
+const tabSearch   = document.getElementById('tabSearch')
+const tabAlbums   = document.getElementById('tabAlbums')
+
+function setActiveTab(tab) {
+  activeTab = tab
+  if (tab === 'search') {
+    searchPanel.style.display = ''
+    albumsPanel.style.display = 'none'
+    tabSearch.classList.add('tab-active')
+    tabAlbums.classList.remove('tab-active')
+  } else {
+    searchPanel.style.display = 'none'
+    albumsPanel.style.display = ''
+    tabSearch.classList.remove('tab-active')
+    tabAlbums.classList.add('tab-active')
+    renderAlbums()
+  }
+}
+
+tabSearch.addEventListener('click', () => setActiveTab('search'))
+tabAlbums.addEventListener('click', () => setActiveTab('albums'))
+
+// ── Results rendering ─────────────────────────────────────────────────────────
+async function renderResults() {
+  const qv = buildQueryVec()
+  if (!qv || !allItems.length) { showEmpty(); return }
+
+  const top    = search(qv, allItems, 24)
+  const fb     = await loadFeedback()
+  const ranked = rerank(qv, top, fb)
 
   showGrid(ranked)
 }
@@ -211,18 +299,71 @@ function buildCard(item) {
   // Click card → log feedback → re-rank
   card.addEventListener('click', async (e) => {
     if (e.target === similarBtn) return
-    if (queryVec) {
-      await saveFeedback(queryVec, embedding)
+    const qv = buildQueryVec()
+    if (qv) {
+      await saveFeedback(qv, embedding)
       await renderResults()
     }
   })
 
-  // "Find similar" → use this item's embedding as the query
+  // "Find similar" → use this item's embedding as the query seed
   similarBtn.addEventListener('click', async (e) => {
     e.stopPropagation()
-    queryVec = embedding
-    searchInput.value = `Similar to: ${metadata.filename}`
+    imageSeedVec = embedding
+    chips = []
+    renderChips()
+    setActiveTab('search')
     await renderResults()
+  })
+
+  return card
+}
+
+// ── Albums tab ────────────────────────────────────────────────────────────────
+const albumsGrid = document.getElementById('albumsGrid')
+
+function renderAlbums() {
+  albumsGrid.innerHTML = ''
+  if (!allItems.length) {
+    albumsGrid.innerHTML = '<div class="empty-albums">Add photos to see albums</div>'
+    return
+  }
+  const k = Math.min(9, Math.max(2, Math.round(Math.sqrt(allItems.length))))
+  const clusters = clusterItems(allItems, k)
+  for (const cluster of clusters) {
+    albumsGrid.appendChild(buildAlbumCard(cluster))
+  }
+}
+
+function buildAlbumCard(cluster) {
+  const card = document.createElement('div')
+  card.className = 'album-card'
+
+  const preview = document.createElement('div')
+  preview.className = 'album-preview'
+
+  // Up to 4 thumbnail previews in a 2×2 grid
+  for (const item of cluster.items.slice(0, 4)) {
+    const img = document.createElement('img')
+    img.src = item.metadata.thumbnail
+    img.alt = item.metadata.filename
+    preview.appendChild(img)
+  }
+
+  const info = document.createElement('div')
+  info.className = 'album-info'
+  info.textContent = `${cluster.items.length} item${cluster.items.length === 1 ? '' : 's'}`
+
+  card.appendChild(preview)
+  card.appendChild(info)
+
+  // Click album → set centroid as imageSeedVec and switch to Search tab
+  card.addEventListener('click', () => {
+    imageSeedVec = cluster.centroid
+    chips = []
+    renderChips()
+    setActiveTab('search')
+    renderResults()
   })
 
   return card
@@ -235,8 +376,8 @@ const ingestFill     = document.getElementById('ingestFill')
 
 function setIngestProgress(text, pct) {
   ingestProgress.classList.add('active')
-  ingestText.textContent   = text
-  ingestFill.style.width   = `${Math.round(pct)}%`
+  ingestText.textContent = text
+  ingestFill.style.width = `${Math.round(pct)}%`
 }
 function clearIngestProgress() {
   ingestProgress.classList.remove('active')
@@ -252,7 +393,6 @@ async function makeThumbnail(imageData) {
   canvas.height = THUMB_SIZE
   const ctx = canvas.getContext('2d')
 
-  // Draw the ImageData (could be from file or frame capture)
   const offscreen = document.createElement('canvas')
   offscreen.width  = imageData.width
   offscreen.height = imageData.height
@@ -281,7 +421,7 @@ async function fileToImageData(file) {
 
 async function ingestImage(file) {
   const key = `${file.name}:${file.lastModified}`
-  if (await hasEmbedding(key)) return  // already indexed
+  if (await hasEmbedding(key)) return
 
   const imageData = await fileToImageData(file)
   const thumbnail  = await makeThumbnail(imageData)
@@ -343,7 +483,7 @@ async function ingestFiles(files) {
   clearIngestProgress()
 
   // Re-run search if there's an active query
-  if (queryVec) await renderResults()
+  if (buildQueryVec()) await renderResults()
 }
 
 // ── Drop zone ─────────────────────────────────────────────────────────────────
@@ -359,18 +499,22 @@ dropZone.addEventListener('drop', (e) => {
 })
 fileInput.addEventListener('change', () => {
   ingestFiles(fileInput.files)
-  fileInput.value = ''  // reset so same file can be picked again
+  fileInput.value = ''
 })
 
 // ── Clear button ──────────────────────────────────────────────────────────────
 document.getElementById('clearBtn').addEventListener('click', async () => {
   if (!confirm('Clear all indexed photos, video frames, and feedback? This cannot be undone.')) return
   await clearAll()
-  allItems = []
-  queryVec = null
-  searchInput.disabled = true
-  searchInput.value = ''
-  searchHint.textContent = 'Add photos or videos to enable search'
+  allItems     = []
+  chips        = []
+  imageSeedVec = null
+  chipInput.disabled      = true
+  chipInput.value         = ''
+  addPositiveBtn.disabled = true
+  addNegativeBtn.disabled = true
+  searchHint.textContent  = 'Add photos or videos to enable search'
+  renderChips()
   updateStats()
   showEmpty()
 })
@@ -393,12 +537,12 @@ document.getElementById('importInput').addEventListener('change', async (e) => {
   const file = e.target.files[0]
   if (!file) return
   try {
-    const data = JSON.parse(await file.text())
+    const data  = JSON.parse(await file.text())
     const count = await importAll(data)
     allItems = await loadAllEmbeddings()
     updateStats()
     if (allItems.length > 0) enableSearch()
-    if (queryVec) await renderResults()
+    if (buildQueryVec()) await renderResults()
     alert(`Imported ${count} item${count === 1 ? '' : 's'}.`)
   } catch (err) {
     alert(`Import failed: ${err.message}`)
